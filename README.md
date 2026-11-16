@@ -1,8 +1,9 @@
 # Speaker BLE
 
 Phone control for the Thylation solar speaker over Bluetooth LE: play a stored
-clip, stop, volume, battery, turn Wi-Fi on for a while, and the "Wi-Fi off
-while a NintiCam holds the Link" switch.
+clip, stop, volume, battery, and the radio mode: Wi-Fi mode (Wi-Fi only; BLE
+for the first 5 minutes after power-on) or Link mode (Thylation Link only, no
+Wi-Fi). The speaker restarts into the mode chosen.
 
 Open https://thylation-research.github.io/speaker-ble/ in **Bluefy** on iPhone (iOS Safari
 has no Web Bluetooth) or in Chrome on Android / desktop.

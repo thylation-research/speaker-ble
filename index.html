@@ -67,7 +67,7 @@
     </div>
     <div style="height:8px"></div>
     <div class="kv">
-      <div>Wi-Fi</div><div id="wifi">–</div>
+      <div>模式</div><div id="mode">–</div>
       <div>相機連線</div><div id="link">–</div>
       <div>上次指令</div><div id="last">–</div>
     </div>
@@ -86,21 +86,13 @@
   </div>
 
   <div class="card">
-    <h2>Wi-Fi</h2>
+    <h2>模式</h2>
     <div class="row">
-      <select id="wifimin"><option value="10">10 分鐘</option><option value="30">30 分鐘</option><option value="60">60 分鐘</option></select>
-      <button id="wifinow">即刻開 Wi-Fi</button>
+      <button class="ghost" id="mwifi">Wi-Fi 模式</button>
+      <button class="ghost" id="mlink">Link 模式</button>
     </div>
-    <p class="mute" style="margin:8px 0 0">開咗就用得 homelite、Talk 同燒 firmware。</p>
-    <div style="height:14px"></div>
-    <div class="switch">
-      <div>連相機時熄 Wi-Fi（省電）</div>
-      <select id="lwifi">
-        <option value="0">關</option><option value="15">開，每 15 分鐘報到</option>
-        <option value="30">開，每 30 分鐘報到</option><option value="60">開，每 60 分鐘報到</option>
-        <option value="120">開，每 2 個鐘報到</option>
-      </select>
-    </div>
+    <p class="mute" style="margin:8px 0 0">Wi-Fi 模式：用 homelite、Talk 同燒 firmware；藍牙開機 5 分鐘後熄，之後要喺 Wi-Fi 網頁轉返 Link。<br>
+    Link 模式：淨係同相機連，Wi-Fi 全熄；喺呢度轉返 Wi-Fi。轉模式喇叭會自己重開機（約 15 秒）。</p>
   </div>
 
   <div class="card">
@@ -243,14 +235,10 @@ async function refresh() {
   $('bat').textContent = s.bat_pct >= 0 ? s.bat_pct + '%' : '–';
   $('batmv').textContent = s.bat_mv > 0 ? s.bat_mv + ' mV' : '';
   if (document.activeElement !== $('vol')) { $('vol').value = s.vol; $('volv').textContent = s.vol; }
-  let w;
-  if (s.lwifi === 'off' || s.lwifi === undefined) w = '長開';
-  else if (s.lwifi === 'parked') w = '熄咗（省電）' + (s.lw_next >= 0 ? '，' + mins(s.lw_next) + '後報到' : '');
-  else w = '開緊' + (s.wifi_s > 0 ? '（仲有 ' + mins(s.wifi_s) + '）' : '');
-  $('wifi').textContent = w;
-  const lv = s.lwifi === 'off' ? '0' : String(s.lw_every);
-  if (![...$('lwifi').options].some(o => o.value === lv)) $('lwifi').add(new Option('開，每 ' + lv + ' 分鐘報到', lv));
-  $('lwifi').value = lv;
+  $('mode').textContent = s.mode === 'link' ? 'Link 模式（Wi-Fi 熄）' : s.mode === 'wifi' ? 'Wi-Fi 模式（藍牙開機 5 分鐘後熄）'
+                        : s.mode === 'none' ? '未揀（舊設定）' : '舊 firmware，未有模式';
+  $('mwifi').disabled = s.mode === 'wifi' || s.mode === undefined;
+  $('mlink').disabled = s.mode === 'link' || s.mode === undefined;
   const l = s.link === 'off' ? '關' : s.link_hb >= 0 && s.link_hb <= 30 ? '連住（' + s.link_hb + ' 秒前有訊號）' : '等緊相機';
   $('link').textContent = l;
   $('last').textContent = s.last || '–';
@@ -274,20 +262,23 @@ async function loadClips() {
 }
 $('stop').onclick = () => act('stop', '停咗');
 
-/* ---- volume, Wi-Fi ---- */
+/* ---- volume, mode ---- */
 $('vol').oninput = () => { $('volv').textContent = $('vol').value; };
 $('vol').onchange = () => act('vol ' + $('vol').value, '音量 ' + $('vol').value);
-$('wifinow').onclick = () => act('wifi ' + $('wifimin').value, 'Wi-Fi 開咗 ' + $('wifimin').value + ' 分鐘（約 10 秒連上）');
+$('mwifi').onclick = () => {
+  if (!confirm('轉 Wi-Fi 模式？藍牙 5 分鐘後會熄，之後要用 Wi-Fi 網頁先轉得返 Link 模式。')) return;
+  act('mode wifi', '轉緊 Wi-Fi 模式，喇叭重開機緊（約 15 秒）');
+};
+$('mlink').onclick = () => {
+  if (!confirm('轉 Link 模式？Wi-Fi 會全熄（homelite、Talk 用唔到），要喺呢頁先轉得返。')) return;
+  act('mode link', '轉緊 Link 模式，喇叭重開機緊，等佢自動重連');
+};
 $('setpin').onclick = async () => {
   const n = $('newpin').value.trim();
   if (!validPin(n)) return say('新 PIN 要係 6 位數字', true);
   if (!dev || !dev.gatt.connected) return say('未連接', true);
   try { await send('pin ' + n); localStorage.setItem('spkPin', n); $('newpin').value = ''; say('喇叭 PIN 改咗，呢部手機都記住咗新 PIN'); }
   catch (e) { say(e.message, true); }
-};
-$('lwifi').onchange = () => {
-  const v = $('lwifi').value;
-  act('lwifi ' + v, v === '0' ? 'Wi-Fi 長開' : '連相機時熄 Wi-Fi，每 ' + v + ' 分鐘報到');
 };
 </script>
 </body>
