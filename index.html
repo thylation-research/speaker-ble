@@ -10,6 +10,10 @@
   The 6-digit PIN is typed once and kept in this browser's localStorage; the
   HMAC key is SHA-256("speaker-pin:" + PIN), so the PIN never goes over the
   air. Source: actuators/src/speaker/ble_page/ (s-366).
+  File transfer (2026-12-09, firmware main/xfer.h): clips replaced / deleted and
+  firmware updated over MCUmgr SMP on the speaker's SMP characteristic, after the
+  PIN is proven on the same connection. Audio is converted in the browser to
+  16 kHz mono and sent as a clip file ("CLP2" header, as the camera does).
 -->
 <style>
   :root { --bg:#f6f4ef; --card:#fff; --ink:#1d2321; --mute:#6b736f; --acc:#1f7a5a; --warn:#b5462f; --line:#e3dfd6; }
@@ -37,6 +41,9 @@
   #msg.err { color:var(--warn); }
   .hide { display:none; }
   .switch { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+  .clip { display:grid; grid-template-columns:1fr auto auto; gap:6px; margin-bottom:6px; }
+  .clip button { width:auto; }
+  progress { width:100%; height:10px; }
 </style>
 </head>
 <body>
@@ -70,14 +77,40 @@
       <div>模式</div><div id="mode">–</div>
       <div>相機連線</div><div id="link">–</div>
       <div>上次指令</div><div id="last">–</div>
+      <div>Firmware</div><div id="fw">–</div>
     </div>
   </div>
 
   <div class="card">
-    <h2>錄音</h2>
-    <div class="grid" id="clips"></div>
-    <div style="height:8px"></div>
+    <h2>錄音 <span class="mute" id="free"></span></h2>
+    <div id="clips"></div>
+    <div style="height:4px"></div>
     <button class="stop" id="stop">停</button>
+  </div>
+
+  <div class="card">
+    <h2>上載錄音</h2>
+    <div class="row">
+      <select id="slot" style="flex:0 0 auto"></select>
+      <input type="file" id="audio" accept="audio/*,.wav,.mp3,.m4a,.ogg">
+    </div>
+    <div style="height:8px"></div>
+    <button id="upload">上載去呢格</button>
+    <p class="mute" style="margin:8px 0 0">任何聲檔都得，手機會轉做 16 kHz 單聲道先傳；同一格本身有嘅錄音會俾佢取代。</p>
+  </div>
+
+  <div class="card">
+    <h2>升級 firmware</h2>
+    <input type="file" id="fwfile" accept=".bin">
+    <div style="height:8px"></div>
+    <button id="fwgo" class="ghost">升級</button>
+    <p class="mute" style="margin:8px 0 0">揀 build_c3/wifi_ls_test.bin。傳完喇叭會自己重開機；重連之後新 firmware 先算數，否則佢會自動用返舊版。</p>
+  </div>
+
+  <div class="card hide" id="xfercard">
+    <h2 id="xferlabel">傳送中</h2>
+    <progress id="xferbar" max="100" value="0"></progress>
+    <div class="mute" id="xfertext"></div>
   </div>
 
   <div class="card">
@@ -91,7 +124,7 @@
       <button class="ghost" id="mwifi">Wi-Fi 模式</button>
       <button class="ghost" id="mlink">Link 模式</button>
     </div>
-    <p class="mute" style="margin:8px 0 0">Wi-Fi 模式：用 homelite、Talk 同燒 firmware；藍牙開機 5 分鐘後熄，之後要喺 Wi-Fi 網頁轉返 Link。<br>
+    <p class="mute" style="margin:8px 0 0">Wi-Fi 模式：用 homelite 同 Talk；藍牙開機 5 分鐘後熄，之後要喺 Wi-Fi 網頁轉返 Link。<br>
     Link 模式：淨係同相機連，Wi-Fi 全熄；喺呢度轉返 Wi-Fi。轉模式喇叭會自己重開機（約 15 秒）。</p>
   </div>
 
@@ -111,6 +144,7 @@
 const BASE = '-8c4d-4be3-84f5-a53b9b63f11c';
 const SVC = '82790000' + BASE, NONCE = '82790001' + BASE, CMD = '82790002' + BASE,
       STATUS = '82790003' + BASE, CLIPS = '82790004' + BASE;
+const SMP_SVC = '8d53dc1d-1db7-4cd3-868b-8a527460aa84', SMP = 'da2e7828-fbce-4e01-ae9e-261174997c48';
 const $ = id => document.getElementById(id);
 let dev = null, chars = {}, queue = Promise.resolve(), timer = null;
 let wantConnected = false, retryTimer = null;   /* stay connected until "斷開" (like FoxBait) */
@@ -180,6 +214,13 @@ async function openLink() {
   say('連接緊 ' + (dev.name || '') + ' …');
   const srv = await (await dev.gatt.connect()).getPrimaryService(SVC);
   for (const u of [NONCE, CMD, STATUS, CLIPS]) chars[u] = await srv.getCharacteristic(u);
+  chars[SMP] = null;                  /* older firmware has no file transfer */
+  smpReset();
+  try {
+    chars[SMP] = await (await dev.gatt.getPrimaryService(SMP_SVC)).getCharacteristic(SMP);
+    chars[SMP].addEventListener('characteristicvaluechanged', onSmp);
+    await chars[SMP].startNotifications();
+  } catch (e) { chars[SMP] = null; }
   $('devname').textContent = dev.name || '';
   $('panel').classList.remove('hide'); $('disconnect').classList.remove('hide');
   $('connect').textContent = '重新連接';
@@ -195,7 +236,7 @@ $('connect').onclick = async () => {
   try {
     if (!dev) {
       dev = await navigator.bluetooth.requestDevice({
-        filters: [{ namePrefix: 'Speaker-' }, { services: [SVC] }], optionalServices: [SVC] });
+        filters: [{ namePrefix: 'Speaker-' }, { services: [SVC] }], optionalServices: [SVC, SMP_SVC] });
       dev.addEventListener('gattserverdisconnected', onGone);
     }
     wantConnected = true;
@@ -242,6 +283,7 @@ async function refresh() {
   const l = s.link === 'off' ? '關' : s.link_hb >= 0 && s.link_hb <= 30 ? '連住（' + s.link_hb + ' 秒前有訊號）' : '等緊相機';
   $('link').textContent = l;
   $('last').textContent = s.last || '–';
+  $('fw').textContent = s.ver ? s.ver + (s.ota_pending ? '（新，未確認）' : '') + (s.xfer && s.xfer !== 'idle' ? ' · ' + s.xfer : '') : '舊版（冇藍牙傳檔）';
   if (s.locked_s > 0) say('PIN 錯太多次：鎖住，仲有 ' + mins(s.locked_s), true);
 }
 $('refresh').onclick = () => refresh();
@@ -250,17 +292,231 @@ $('refresh').onclick = () => refresh();
 async function loadClips() {
   let j;
   try { j = await serial(() => readJson(CLIPS)); } catch (e) { return say('讀唔到錄音清單', true); }
+  clipList = j.ok ? j : { clips: [], free_s: 0 };
   const box = $('clips'); box.textContent = '';
-  if (!j.ok || !j.clips.length) { box.innerHTML = '<p class="mute">冇錄音</p>'; return; }
-  for (const c of j.clips) {
+  $('free').textContent = j.ok ? '（仲有 ' + j.free_s.toFixed(1) + ' 秒位）' : '';
+  if (!j.ok || !j.clips.length) box.innerHTML = '<p class="mute">冇錄音</p>';
+  for (const c of (j.ok ? j.clips : [])) {
+    const row = document.createElement('div'); row.className = 'clip';
     const b = document.createElement('button');
-    b.className = 'ghost';
-    b.textContent = '▶ ' + c.n + ' ' + (c.name || '') + ' · ' + c.s.toFixed(0) + 's';
+    b.className = 'ghost'; b.style.textAlign = 'left';
+    b.textContent = '▶ ' + c.n + ' ' + (c.name || '') + ' · ' + c.s.toFixed(1) + 's';
     b.onclick = () => act('play ' + c.n, '播緊第 ' + c.n + ' 段');
-    box.appendChild(b);
+    const r = document.createElement('button'); r.className = 'ghost'; r.textContent = '換';
+    r.onclick = () => { $('slot').value = c.n; $('audio').click(); };
+    const d = document.createElement('button'); d.className = 'stop'; d.textContent = '刪';
+    d.onclick = () => delClip(c.n, c.name);
+    row.append(b, r, d); box.appendChild(row);
   }
+  const sel = $('slot'), keep = sel.value; sel.textContent = '';
+  const used = new Set((j.ok ? j.clips : []).map(c => c.n));
+  for (let n = 1; n <= 8; n++) {
+    const o = document.createElement('option'); o.value = n;
+    o.textContent = '第 ' + n + ' 格' + (used.has(n) ? '（取代）' : '（空）'); sel.appendChild(o);
+  }
+  const firstFree = [1, 2, 3, 4, 5, 6, 7, 8].find(n => !used.has(n)) || 1;
+  sel.value = keep && !justUploaded ? keep : firstFree; justUploaded = false;
+  const can = !!chars[SMP];
+  for (const id of ['upload', 'fwgo']) $(id).disabled = !can;
+  if (!can) $('free').textContent += ' · 呢個 firmware 未識藍牙傳檔';
 }
 $('stop').onclick = () => act('stop', '停咗');
+
+/* ---- file transfer: MCUmgr SMP (firmware main/xfer.h) ---- */
+let clipList = { clips: [], free_s: 0 }, justUploaded = false;
+const FRAME = 180;                     /* fits one write at the iPhone's usual MTU (185); the board takes up to 520 */
+const RC = { 2: '喇叭位唔夠', 3: '請求唔啱', 4: '超時', 5: '冇呢段錄音', 9: '核對唔啱（檔案壞咗）', 10: '喇叭忙緊',
+             11: '唔准（PIN 未證實）', 8: '呢個 firmware 唔支援' };
+function cborHead(major, n) {
+  if (n < 24) return [major << 5 | n];
+  if (n < 256) return [major << 5 | 24, n];
+  if (n < 65536) return [major << 5 | 25, n >> 8, n & 255];
+  return [major << 5 | 26, (n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255];
+}
+function cborMap(obj) {                /* text keys; values: unsigned int, string, bool, Uint8Array */
+  const parts = [], te = new TextEncoder(), keys = Object.keys(obj);
+  parts.push(Uint8Array.from(cborHead(5, keys.length)));
+  for (const k of keys) {
+    const kb = te.encode(k), v = obj[k];
+    parts.push(Uint8Array.from(cborHead(3, kb.length)), kb);
+    if (v instanceof Uint8Array) parts.push(Uint8Array.from(cborHead(2, v.length)), v);
+    else if (typeof v === 'string') { const b = te.encode(v); parts.push(Uint8Array.from(cborHead(3, b.length)), b); }
+    else if (typeof v === 'boolean') parts.push(Uint8Array.of(v ? 0xf5 : 0xf4));
+    else parts.push(Uint8Array.from(cborHead(0, v)));
+  }
+  return concat(parts);
+}
+function concat(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+function cborRead(b) {                 /* enough for the board's answers */
+  let i = 0;
+  function item() {
+    const ib = b[i++], major = ib >> 5, ai = ib & 31;
+    let n = ai;
+    if (ai === 24) n = b[i++];
+    else if (ai === 25) { n = b[i] << 8 | b[i + 1]; i += 2; }
+    else if (ai === 26) { n = ((b[i] << 24) >>> 0) + (b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3]); i += 4; }
+    else if (ai === 27) { n = 0; for (let k = 0; k < 8; k++) n = n * 256 + b[i++]; }
+    if (major === 0) return n;
+    if (major === 1) return -1 - n;
+    if (major === 2) { const v = b.slice(i, i + n); i += n; return v; }
+    if (major === 3) { const v = new TextDecoder().decode(b.slice(i, i + n)); i += n; return v; }
+    if (major === 4) { const a = []; for (let k = 0; k < n; k++) a.push(item()); return a; }
+    if (major === 5) { const m = {}; for (let k = 0; k < n; k++) { const key = item(); m[key] = item(); } return m; }
+    if (major === 7) return ai === 21 ? true : ai === 20 ? false : null;
+    throw new Error('CBOR ' + major);
+  }
+  return b.length ? item() : {};
+}
+const WINDOW = 4;                      /* frames in flight; the board queues 8. Waiting for each answer
+                                          costs up to a second per frame on a link with latency. */
+let smpSeq = 0, smpBuf = new Uint8Array(0), smpQ = [], smpWaiters = [];
+function smpFrame(op, group, cmd, body, seq) {
+  const p = cborMap(body), f = new Uint8Array(8 + p.length);
+  f.set([op | 1 << 3, 0, p.length >> 8, p.length & 255, group >> 8, group & 255, seq & 255, cmd]); f.set(p, 8);
+  return f;
+}
+function onSmp(ev) {                   /* answers may come cut to the MTU: join them */
+  const v = ev.target.value;
+  smpBuf = concat([smpBuf, new Uint8Array(v.buffer, v.byteOffset, v.byteLength)]);
+  while (smpBuf.length >= 8) {
+    const n = 8 + (smpBuf[2] << 8 | smpBuf[3]);
+    if (smpBuf.length < n) break;
+    const f = smpBuf.slice(0, n); smpBuf = smpBuf.slice(n);
+    if (smpWaiters.length) smpWaiters.shift()(f); else smpQ.push(f);
+  }
+}
+function smpReset() { smpBuf = new Uint8Array(0); smpQ = []; smpWaiters = []; }
+function nextAnswer() {
+  return new Promise((res, rej) => {
+    if (smpQ.length) return res(smpQ.shift());
+    const w = f => { clearTimeout(t); res(f); };
+    const t = setTimeout(() => { const i = smpWaiters.indexOf(w); if (i >= 0) smpWaiters.splice(i, 1); rej(new Error('喇叭冇回應')); }, 20000);
+    smpWaiters.push(w);
+  });
+}
+function answerBody(f, seq) {
+  const r = cborRead(f.slice(8));
+  if (f[6] !== seq) throw new Error('回應次序錯咗');
+  const rc = (r.err && r.err.rc) || r.rc || 0;
+  if (rc) throw new Error('喇叭拒絕：' + (RC[rc] || 'rc ' + rc));
+  return r;
+}
+async function smpWrite(op, group, cmd, body) {   /* returns the sequence number used */
+  if (!chars[SMP]) throw new Error('呢個 firmware 未識藍牙傳檔');
+  const seq = smpSeq = (smpSeq + 1) & 255, frame = smpFrame(op, group, cmd, body, seq), c = chars[SMP];
+  await (c.writeValueWithoutResponse ? c.writeValueWithoutResponse(frame) : c.writeValue(frame));
+  return seq;
+}
+async function smpCall(op, group, cmd, body) {
+  const seq = await smpWrite(op, group, cmd, body);
+  return answerBody(await nextAnswer(), seq);
+}
+function showXfer(label, done, total, t0) {
+  $('xfercard').classList.remove('hide'); $('xferlabel').textContent = label;
+  $('xferbar').value = total ? Math.floor(done * 100 / total) : 0;
+  const dt = (Date.now() - t0) / 1000, rate = dt ? done / 1024 / dt : 0;
+  const left = rate ? (total - done) / 1024 / rate : 0;
+  $('xfertext').textContent = Math.floor(done / 1024) + ' / ' + Math.ceil(total / 1024) + ' KB · ' + rate.toFixed(1) + ' KB/s'
+    + (done < total ? ' · 仲要約 ' + mins(Math.ceil(left)) : '');
+}
+/* Send data with one SMP write command (group, cmd), up to WINDOW frames ahead of the
+   answers; the first frame carries `head`. */
+async function sendAll(group, cmd, data, head, name, label) {
+  const t0 = Date.now(), pending = [];
+  let off = 0, last = null;
+  while (off < data.length || pending.length) {
+    while (off < data.length && pending.length < WINDOW) {
+      const first = off === 0, base = Object.assign({ off }, first ? head : {}, name ? { name } : {});
+      const room = FRAME - smpFrame(2, group, cmd, Object.assign({ data: new Uint8Array(0) }, base), 0).length - 3;
+      const n = Math.min(room, data.length - off);
+      pending.push([await smpWrite(2, group, cmd, Object.assign({ data: data.subarray(off, off + n) }, base)), off + n]);
+      off += n;
+    }
+    const [seq, want] = pending.shift();
+    last = answerBody(await nextAnswer(), seq);
+    if (last.off !== want) throw new Error('喇叭收到 ' + last.off + '，應該係 ' + want);
+    showXfer(label, want, data.length, t0);
+  }
+  return last;
+}
+async function sha256(b) { return new Uint8Array(await crypto.subtle.digest('SHA-256', b)); }
+const sameBytes = (a, b) => a.length === b.length && a.every((x, k) => x === b[k]);
+
+async function fileToPcm(file) {       /* any audio the browser can decode -> 16 kHz mono s16le */
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ac = new AC();
+  const audio = await ac.decodeAudioData(await file.arrayBuffer());
+  if (ac.close) ac.close();
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(audio.duration * 16000)), 16000);
+  const src = off.createBufferSource(); src.buffer = audio; src.connect(off.destination); src.start();
+  const f = (await off.startRendering()).getChannelData(0), pcm = new Int16Array(f.length);
+  for (let k = 0; k < f.length; k++) pcm[k] = Math.max(-1, Math.min(1, f[k])) * 32767;
+  return new Uint8Array(pcm.buffer);
+}
+function packClip(pcm, name) {         /* "CLP2", u32 rate, u32 PCM bytes, 20-byte name, PCM (little-endian) */
+  const h = new Uint8Array(32), dv = new DataView(h.buffer);
+  h.set(new TextEncoder().encode('CLP2'));
+  dv.setUint32(4, 16000, true); dv.setUint32(8, pcm.length, true);
+  let nb = new TextEncoder().encode(name);
+  while (nb.length > 20) { name = name.slice(0, -1); nb = new TextEncoder().encode(name); }
+  h.set(nb, 12);
+  return concat([h, pcm]);
+}
+function busy(on) { for (const id of ['upload', 'fwgo', 'stop']) $(id).disabled = on || (id !== 'stop' && !chars[SMP]); }
+
+$('upload').onclick = async () => {
+  const file = $('audio').files[0], n = +$('slot').value;
+  if (!file) return say('先揀個聲檔', true);
+  if (!dev || !dev.gatt.connected) return say('未連接', true);
+  busy(true);
+  try {
+    say('轉換緊聲檔 …');
+    const pcm = await fileToPcm(file), secs = pcm.length / 32000;
+    const old = clipList.clips.find(c => c.n === n), room = clipList.free_s + (old ? old.s : 0);
+    if (secs > room) throw new Error('太長：' + secs.toFixed(1) + ' 秒，得 ' + room.toFixed(1) + ' 秒位');
+    const name = file.name.replace(/\.[^.]*$/, '').slice(0, 20) || 'clip';
+    const clp = packClip(pcm, name), path = '/lfs/clips/' + n + '.clp';
+    await serial(async () => {
+      await sendAll(8, 0, clp, { len: clp.length }, path, '上載第 ' + n + ' 格：' + name);
+      const h = await smpCall(0, 8, 2, { name: path, type: 'sha256' });
+      if (!sameBytes(h.output || new Uint8Array(0), await sha256(clp))) throw new Error('喇叭上面嗰段同傳去嘅唔一樣，再傳一次');
+    });
+    say('第 ' + n + ' 格：' + name + '（' + secs.toFixed(1) + ' 秒）上載咗，核對無誤');
+    $('audio').value = ''; justUploaded = true;
+  } catch (e) { say(e.message || String(e), true); }
+  busy(false); $('xfercard').classList.add('hide');
+  await loadClips();
+};
+
+async function delClip(n, name) {
+  if (!confirm('刪除第 ' + n + ' 格「' + (name || '') + '」？')) return;
+  if (!dev || !dev.gatt.connected) return say('未連接', true);
+  try {
+    await serial(() => smpCall(2, 8, 0, { off: 0, data: new Uint8Array(0), name: '/lfs/clips/' + n + '.clp', len: 0 }));
+    say('刪咗第 ' + n + ' 格');
+  } catch (e) { say(e.message || String(e), true); }
+  await loadClips();
+}
+
+$('fwgo').onclick = async () => {
+  const file = $('fwfile').files[0];
+  if (!file) return say('先揀 firmware 檔（.bin）', true);
+  if (!dev || !dev.gatt.connected) return say('未連接', true);
+  const img = new Uint8Array(await file.arrayBuffer());
+  if (img.length < 1024 || img[0] !== 0xE9) return say('呢個唔係 ESP32 firmware（.bin）', true);
+  if (!confirm('升級 firmware？傳緊唔好閂呢頁；傳完喇叭會重開機。')) return;
+  busy(true);
+  try {
+    const sha = await sha256(img);
+    const last = await serial(() => sendAll(1, 1, img, { len: img.length, sha, image: 0 }, null, '升級 firmware'));
+    say('傳完' + (last.match ? '，核對無誤' : '') + '：喇叭重開緊，連返之後會自動確認新 firmware');
+  } catch (e) { say('升級失敗：' + (e.message || e) + '（喇叭繼續用舊 firmware）', true); }
+  busy(false); $('xfercard').classList.add('hide');
+};
 
 /* ---- volume, mode ---- */
 $('vol').oninput = () => { $('volv').textContent = $('vol').value; };
